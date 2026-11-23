@@ -528,6 +528,29 @@ let level = 1;
 
 let gameState = "ready";
 let gameLoop = null;
+// FOOD ANIMATION
+let foodPulse = 0;
+
+// PARTICLE EFFECTS
+let particles = [];
+// Smooth movement animation state
+let previousSnake = [];
+let lastMoveTime = 0;
+let moveDuration = 140;
+let animationFrame = null;
+// TIME REWIND SYSTEM
+let snakeHistory = [];
+let isRewinding = false;
+let rewindSpeed = 2;
+let maxHistory = 150;
+let deathRewindTimer = 2000;
+let deathTime = 0;
+let deathLoop = null;
+// CRASH EFFECTS
+let crashShakeUntil = 0;
+let crashFlashUntil = 0;
+let crashShakeStrength = 8;
+
 
 let bestScore = Number(localStorage.getItem("snakeBest") || 0);
 
@@ -547,12 +570,26 @@ function resetGame() {
         {x: 8, y: 12}
     ];
 
+    // Keep a copy of the snake's positions for smooth rendering.
+    previousSnake = snake.map(segment => ({...segment}));
+    lastMoveTime = performance.now();
+
     direction = {x: 1, y: 0};
     nextDirection = {x: 1, y: 0};
 
     score = 0;
     foodsEaten = 0;
     level = 1;
+    particles = [];
+    // Reset time rewind
+    snakeHistory = [];
+    isRewinding = false;
+    // Save the starting position as the first memory
+    saveSnakeHistory();
+
+ // Clear any previous rescue timer
+    clearInterval(deathLoop);
+    deathLoop = null;
 
     updateStats();
     spawnFood();
@@ -601,6 +638,10 @@ function pauseGame() {
         gameState = "paused";
 
         clearInterval(gameLoop);
+        if (animationFrame !== null) {
+            cancelAnimationFrame(animationFrame);
+            animationFrame = null;
+        }
 
         showOverlay(
             "PAUSED",
@@ -618,19 +659,88 @@ function pauseGame() {
         runGameLoop();
     }
 }
-
 function endGame() {
 
-    gameState = "gameover";
-
+    // Stop normal gameplay
     clearInterval(gameLoop);
 
+    if (animationFrame !== null) {
+        cancelAnimationFrame(animationFrame);
+        animationFrame = null;
+    }
+
+    // If history exists, give the player a chance to rewind
+    if (snakeHistory.length > 0) {
+
+        gameState = "rewind-death";
+        deathTime = performance.now();
+        isRewinding = false;
+        statusText.textContent = "REWIND AVAILABLE";
+        statusDot.classList.add("active");
+
+
+        updateStatus();
+
+        // Keep the canvas animating during the rescue window
+        animateSnake();
+
+        clearInterval(deathLoop);
+
+        deathLoop = setInterval(() => {
+
+            // Player activated rewind
+            if (isRewinding) {
+
+                rewindSnake();
+
+                // Successful rewind brings the player back
+                if (gameState === "running") {
+
+                    clearInterval(deathLoop);
+                    deathLoop = null;
+
+                    runGameLoop();
+                    updateStatus();
+
+                    return;
+                }
+            }
+
+            // Rescue time expired
+            if (performance.now() - deathTime >= deathRewindTimer) {
+
+                clearInterval(deathLoop);
+                deathLoop = null;
+
+                finishGameOver();
+            }
+
+            drawGame();
+
+        }, 16);
+
+        return;
+    }
+
+    // No history available: normal game over
+    finishGameOver();
+}
+function finishGameOver() {
+
+    gameState = "gameover";
+    isRewinding = false;
+
+    clearInterval(gameLoop);
+    clearInterval(deathLoop);
+
+    if (animationFrame !== null) {
+        cancelAnimationFrame(animationFrame);
+        animationFrame = null;
+    }
+
     if (score > bestScore) {
-
         bestScore = score;
-
         localStorage.setItem("snakeBest", bestScore);
-
     }
 
     updateStats();
@@ -639,7 +749,9 @@ function endGame() {
     showOverlay(
         "GAME OVER",
         `You scored <span style="color:#39ff88">${score}</span>.<br>
-        ${score >= bestScore && score > 0 ? "New personal record!" : "Ready to beat your record?"}`,
+        ${score >= bestScore && score > 0
+            ? "New personal record!"
+            : "Ready to beat your record?"}`,
         "PLAY AGAIN"
     );
 }
@@ -649,13 +761,39 @@ function runGameLoop() {
     clearInterval(gameLoop);
 
     const speed = Math.max(65, 140 - ((level - 1) * 8));
+    moveDuration = speed;
+    lastMoveTime = performance.now();
 
     gameLoop = setInterval(() => {
 
-        updateGame();
+        if (isRewinding) {
+            rewindSnake();
+        } else {
+            updateGame();
+        }
+
         drawGame();
+        lastMoveTime = performance.now();
+        
 
     }, speed);
+
+    // Draw between movement steps to create the illusion of gliding.
+    if (animationFrame === null) {
+        animateSnake();
+    }
+}
+
+function animateSnake() {
+
+    if (gameState !== "running" && gameState !== "rewind-death") {
+        animationFrame = null;
+        return;
+    }
+    updateParticles();
+
+    drawGame();
+    animationFrame = requestAnimationFrame(animateSnake);
 }
 
 /* =====================================
@@ -663,6 +801,9 @@ function runGameLoop() {
 ===================================== */
 
 function updateGame() {
+
+    // Save the previous grid positions before the snake moves.
+    previousSnake = snake.map(segment => ({...segment}));
 
     direction = {...nextDirection};
 
@@ -698,6 +839,10 @@ function updateGame() {
     snake.unshift(head);
 
     if (eating) {
+        createParticles(
+        food.x * CELL + CELL / 2,
+        food.y * CELL + CELL / 2
+       ); 
 
         score += 10;
         foodsEaten++;
@@ -714,6 +859,58 @@ function updateGame() {
 
         snake.pop();
     }
+    saveSnakeHistory();
+}
+function saveSnakeHistory() {
+
+    const snapshot = snake.map(segment => ({
+        x: segment.x,
+        y: segment.y
+    }));
+
+    snakeHistory.push(snapshot);
+
+    if (snakeHistory.length > maxHistory) {
+        snakeHistory.shift();
+    }
+}
+function rewindSnake() {
+
+    if (snakeHistory.length === 0) {
+        return;
+    }
+
+    previousSnake = snake.map(segment => ({ ...segment }));
+
+    for (let i = 0; i < rewindSpeed; i++) {
+
+        if (snakeHistory.length === 0) {
+            break;
+        }
+
+        snake = snakeHistory.pop();
+    }
+
+    // Recover the direction from the restored snake's body
+    if (snake.length > 1) {
+
+        direction = {
+            x: snake[0].x - snake[1].x,
+            y: snake[0].y - snake[1].y
+        };
+
+        nextDirection = { ...direction };
+    }
+
+    lastMoveTime = performance.now();
+
+    // If rewind was activated during the death window,
+    // restore the game to normal gameplay.
+    if (gameState === "rewind-death") {
+
+        gameState = "running";
+        isRewinding = false;
+    }
 }
 
 /* =====================================
@@ -729,6 +926,12 @@ function drawGame() {
     drawGrid();
     drawFood();
     drawSnake();
+    if (isRewinding) {
+        ctx.fillStyle = "rgba(0, 255, 255, 0.08)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    }
+    drawParticles();
 }
 
 function drawGrid() {
@@ -757,9 +960,16 @@ function drawSnake() {
     snake.forEach((segment, index) => {
 
         const padding = 2;
-        const x = segment.x * CELL + padding;
-        const y = segment.y * CELL + padding;
         const size = CELL - padding * 2;
+
+        // Interpolate between the previous and current grid positions.
+        const previous = previousSnake[index] || previousSnake[previousSnake.length - 1] || segment;
+        const progress = Math.min(1, (performance.now() - lastMoveTime) / moveDuration);
+        const smoothProgress = progress * progress * (3 - 2 * progress);
+        const gridX = previous.x + (segment.x - previous.x) * smoothProgress;
+        const gridY = previous.y + (segment.y - previous.y) * smoothProgress;
+        const x = gridX * CELL + padding;
+        const y = gridY * CELL + padding;
 
         const isHead = index === 0;
 
@@ -841,11 +1051,16 @@ function drawFood() {
 
     const centerX = food.x * CELL + CELL / 2;
     const centerY = food.y * CELL + CELL / 2;
+        // Animate the food's size
+    foodPulse += 0.08;
+
+    const pulse = Math.sin(foodPulse);
+    const foodRadius = CELL * 0.32 + pulse * 2;
 
     ctx.save();
 
     ctx.shadowColor = "#ff5078";
-    ctx.shadowBlur = 18;
+    ctx.shadowBlur = 18  + pulse * 5;
 
     ctx.fillStyle = "#ff5078";
 
@@ -854,7 +1069,7 @@ function drawFood() {
     ctx.arc(
         centerX,
         centerY,
-        CELL * 0.32,
+        foodRadius,
         0,
         Math.PI * 2
     );
@@ -879,7 +1094,66 @@ function drawFood() {
 
     ctx.restore();
 }
+function createParticles(x, y) {
 
+    for (let i = 0; i < 12; i++) {
+
+        const angle = Math.random() * Math.PI * 2;
+        const speed = Math.random() * 3 + 1;
+
+        particles.push({
+            x: x,
+            y: y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            life: 1,
+            size: Math.random() * 4 + 2
+        });
+    }
+}
+function updateParticles() {
+
+    particles.forEach(particle => {
+
+        particle.x += particle.vx;
+        particle.y += particle.vy;
+
+        particle.life -= 0.025;
+        particle.size *= 0.98;
+
+    });
+
+    particles = particles.filter(particle => particle.life > 0);
+}
+function drawParticles() {
+
+    particles.forEach(particle => {
+
+        ctx.save();
+
+        ctx.globalAlpha = particle.life;
+
+        ctx.fillStyle = "#39ff88";
+
+        ctx.shadowColor = "#39ff88";
+        ctx.shadowBlur = 12;
+
+        ctx.beginPath();
+
+        ctx.arc(
+            particle.x,
+            particle.y,
+            particle.size,
+            0,
+            Math.PI * 2
+        );
+
+        ctx.fill();
+
+        ctx.restore();
+
+    });
+}
 function roundRect(ctx, x, y, width, height, radius) {
 
     ctx.beginPath();
@@ -917,6 +1191,13 @@ function changeDirection(newDirection) {
 document.addEventListener("keydown", (event) => {
 
     const key = event.key.toLowerCase();
+        // TIME REWIND
+    if (
+        key === "r" &&
+        (gameState === "running" || gameState === "rewind-death")
+    ) {
+        isRewinding = true;
+    }
 
     const keys = [
         "arrowup",
@@ -966,6 +1247,14 @@ document.addEventListener("keydown", (event) => {
             }
             break;
     }
+    
+});
+document.addEventListener("keyup", function(e) {
+
+    if (e.key.toLowerCase() === "r") {
+        isRewinding = false;
+    }
+
 });
 
 /* =====================================
